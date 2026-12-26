@@ -1,0 +1,26 @@
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Firmas y secretos (nunca al repositorio)
+*.jks
+*.keystore
+keystore.properties
+play-service-account.json
+*.env
+
+# APKs generados: se publican como release, no en el historial
+dist/
+web/download/*.apk
+
+# Web
+node_modules/
+
+# Caché de Kotlin
+.kotlin/

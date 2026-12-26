@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SRT For Android — Cámara, pantalla y audio por SRT desde tu móvil</title>
+<meta name="description" content="SRT For Android convierte tu teléfono o tablet en un emisor SRT: cámara, pantalla con audio del sistema, archivos multimedia, cámara USB, micrófono y audio del sistema. Incluye monitor SRT, router y estadísticas del enlace." />
+<link rel="icon" type="image/png" href="app-icon.png" />
+<link rel="apple-touch-icon" href="app-icon.png" />
+<style>
+  :root{
+    --bg:#0c0705;
+    --text:#fdf1e9;
+    --muted:#d3b7a4;
+    --accent:#ff8a3d;
+    --accent-bright:#ffc59a;
+    --accent-deep:#7a3200;
+    --glass:rgba(255,255,255,.07);
+    --glass-strong:rgba(255,255,255,.12);
+    --stroke:rgba(255,255,255,.16);
+    --green:#4ade80;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:
+      radial-gradient(1100px 700px at 85% -10%, rgba(255,138,61,.26), transparent 60%),
+      radial-gradient(900px 600px at 5% 10%, rgba(255,138,61,.12), transparent 55%),
+      radial-gradient(800px 500px at 50% 110%, rgba(255,197,154,.08), transparent 60%),
+      var(--bg);
+    background-attachment:fixed;
+    color:var(--text);
+    font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent-bright);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 22px}
+
+  header{
+    position:sticky;top:0;z-index:10;
+    border-bottom:1px solid rgba(255,255,255,.08);
+    background:rgba(12,7,5,.6);
+    backdrop-filter:blur(18px) saturate(140%);
+    -webkit-backdrop-filter:blur(18px) saturate(140%);
+  }
+  .nav{display:flex;align-items:center;gap:16px;height:64px}
+  .logo{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.2px}
+  .logo .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 16px var(--accent)}
+  .nav nav{margin-left:auto;display:flex;gap:20px;font-size:14px;flex-wrap:wrap}
+  .nav nav a{color:var(--muted)}
+  .nav nav a:hover{color:var(--text);text-decoration:none}
+
+  .hero{padding:72px 0 44px;display:grid;grid-template-columns:1.12fr .88fr;gap:48px;align-items:center}
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--accent-bright);
+    border:1px solid rgba(255,138,61,.35);
+    background:rgba(255,138,61,.12);
+    border-radius:999px;padding:6px 12px;
+  }
+  h1{font-size:clamp(34px,5vw,56px);line-height:1.08;letter-spacing:-.02em;margin:18px 0 16px}
+  h1 span{color:var(--accent)}
+  .lead{font-size:18px;color:var(--muted);max-width:600px}
+  .actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+  .btn{
+    display:inline-flex;align-items:center;gap:10px;font-weight:650;font-size:15px;
+    padding:14px 20px;border-radius:14px;border:1px solid transparent;cursor:pointer;
+  }
+  .btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent-deep));color:#160800;box-shadow:0 10px 30px rgba(255,138,61,.28)}
+  .btn.primary:hover{text-decoration:none;filter:brightness(1.06)}
+  .btn.ghost{border-color:var(--stroke);background:var(--glass);color:var(--text)}
+  .btn.ghost:hover{background:var(--glass-strong);text-decoration:none}
+  .meta{font-size:13px;color:var(--muted);margin-top:14px}
+
+  .shot{
+    border-radius:26px;padding:14px;border:1px solid var(--stroke);
+    background:linear-gradient(160deg,rgba(255,255,255,.10),rgba(255,255,255,.03));
+    box-shadow:0 30px 80px rgba(0,0,0,.5);
+    display:flex;align-items:center;justify-content:center;gap:18px;
+  }
+  .shot img{width:150px;height:150px;border-radius:32px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+  .shot .tag{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.12em}
+  .shot .name{font-size:22px;font-weight:700;margin-top:4px}
+  .shot .sub{font-size:13px;color:var(--muted);margin-top:6px}
+
+  section{padding:54px 0;border-top:1px solid rgba(255,255,255,.06)}
+  h2{font-size:clamp(24px,3vw,34px);letter-spacing:-.01em;margin:0 0 12px}
+  .section-lead{color:var(--muted);max-width:760px;margin:0 0 26px}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px}
+  .card{
+    border-radius:20px;padding:20px;border:1px solid var(--stroke);
+    background:linear-gradient(160deg,rgba(255,255,255,.08),rgba(255,255,255,.02));
+  }
+  .card h3{margin:0 0 8px;font-size:17px}
+  .card p,.card li{color:var(--muted);font-size:14px;margin:0}
+  .card ul{margin:8px 0 0;padding-left:18px;display:grid;gap:6px}
+  .card .ico{
+    width:36px;height:36px;border-radius:10px;display:grid;place-items:center;
+    background:rgba(255,138,61,.16);border:1px solid rgba(255,138,61,.35);
+    color:var(--accent-bright);font-weight:700;margin-bottom:12px;
+  }
+
+  .notice{
+    border-radius:16px;padding:16px 18px;border:1px solid rgba(255,138,61,.35);
+    background:rgba(255,138,61,.10);color:var(--text);font-size:14px;margin:18px 0 0;
+  }
+  code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;
+    background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.1);
+    border-radius:6px;padding:1px 6px;color:var(--accent-bright);
+  }
+  pre{
+    margin:14px 0 0;padding:16px;border-radius:14px;overflow:auto;
+    background:rgba(0,0,0,.35);border:1px solid var(--stroke);font-size:13px;
+  }
+  pre code{background:none;border:0;padding:0;color:var(--text)}
+
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  td{padding:12px 10px;border-bottom:1px solid rgba(255,255,255,.08);vertical-align:top;color:var(--muted)}
+  td:first-child{color:var(--text);font-weight:600;width:210px}
+  .ok{color:var(--green)}
+
+  .steps{display:grid;gap:12px}
+  .step{border-radius:16px;padding:16px 18px;border:1px solid var(--stroke);background:var(--glass)}
+  .step p{margin:0;color:var(--muted);font-size:14px}
+  .step b{color:var(--text)}
+
+  footer{border-top:1px solid rgba(255,255,255,.08);padding:28px 0 40px;color:var(--muted);font-size:13px}
+  footer p{margin:6px 0}
+
+  @media (max-width:860px){
+    .hero{grid-template-columns:1fr;gap:28px;padding-top:44px}
+    .nav nav{display:none}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <div class="logo"><span class="dot"></span> SRT For Android</div>
+    <nav>
+      <a href="#herramientas">Herramientas</a>
+      <a href="#como">Cómo funciona</a>
+      <a href="#compatibilidad">Compatibilidad</a>
+      <a href="#instalar">Instalar</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap" style="border-top:0">
+    <div>
+      <span class="eyebrow">SRT · MPEG-TS · H.264 + AAC</span>
+      <h1>Tu teléfono como <span>fuente SRT</span> profesional</h1>
+      <p class="lead">
+        SRT For Android emite cámara, pantalla, archivos multimedia, cámara USB,
+        micrófono y audio del sistema por el protocolo SRT. Incluye monitor con
+        estadísticas del enlace, guías y medidor de nivel, y un router que reemite
+        cualquier flujo en su propia dirección.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/becerrapedro4/SRT-For-Android/releases/latest" target="_blank" rel="noopener">Descargar APK</a>
+        <a class="btn ghost" href="#como">Ver cómo funciona</a>
+      </div>
+      <p class="meta">Android 8.0 o superior · arm64-v8a · interfaz con acento naranja · software libre (MIT + MPL-2.0)</p>
+    </div>
+    <div class="shot">
+      <img src="app-icon.png" alt="Icono de SRT For Android" />
+      <div>
+        <div class="tag">Protocolo abierto</div>
+        <div class="name">SRT For Android</div>
+        <div class="sub">Emite y recibe SRT al mismo tiempo.<br />Compatible con VLC, FFmpeg y OBS.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="herramientas">
+    <div class="wrap">
+      <h2>Herramientas incluidas</h2>
+      <p class="section-lead">
+        Todas las fuentes publican en la misma dirección SRT de la app
+        (configurable en <b>Red SRT</b>) y todas se pueden ver a la vez que se emiten.
+      </p>
+      <div class="cards">
+        <div class="card">
+          <div class="ico">C</div>
+          <h3>Cámara</h3>
+          <ul>
+            <li>Resolución y fps ajustables, con enfoque, zoom, ISO, obturación y balance de blancos</li>
+            <li>Micrófono, audio del sistema o mezcla de los dos</li>
+            <li>Vista previa y grabación local</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="ico">P</div>
+          <h3>Pantalla</h3>
+          <p>Comparte la pantalla con audio del sistema (Android 10 o superior) o micrófono.</p>
+        </div>
+        <div class="card">
+          <div class="ico">A</div>
+          <h3>Audio</h3>
+          <p>Micrófono, pista de audio de un archivo o audio del sistema como fuente SRT independiente.</p>
+        </div>
+        <div class="card">
+          <div class="ico">M</div>
+          <h3>Multimedia</h3>
+          <p>Lista de vídeo, fotos y audio en orden, con pausa, búsqueda y bucle.</p>
+        </div>
+        <div class="card">
+          <div class="ico">U</div>
+          <h3>Cámara USB (UVC)</h3>
+          <p>Captura real de cámaras USB con su monitor de vista previa y resolución seleccionable.</p>
+        </div>
+        <div class="card">
+          <div class="ico">R</div>
+          <h3>Router</h3>
+          <p>Tres salidas SRT independientes. Asigna un flujo a cada una y cámbialo sin cortar al receptor.</p>
+        </div>
+        <div class="card">
+          <div class="ico">V</div>
+          <h3>Monitor</h3>
+          <ul>
+            <li>Reproduce vídeo y audio de cualquier flujo SRT</li>
+            <li>Guías (tercios, 2.39, 4:3, 9:16) y medidor de nivel</li>
+            <li>Estadísticas: fps, Mb/s, RTT y pérdida de paquetes</li>
+            <li>Modo proxy, PiP y vista limpia a pantalla completa</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="como">
+    <div class="wrap">
+      <h2>Cómo funciona</h2>
+      <p class="section-lead">
+        SRT transporta el flujo con recuperación de paquetes perdidos por UDP.
+        El vídeo sale en H.264 y el audio en AAC, empaquetados en MPEG-TS:
+        cualquier receptor SRT estándar puede abrirlo.
+      </p>
+
+      <div class="cards">
+        <div class="card">
+          <div class="ico">1</div>
+          <h3>Emisión</h3>
+          <p>MediaCodec codifica H.264 y AAC-LC. El puente nativo los empaqueta en MPEG-TS y los
+          envía por SRT. La dirección por defecto es <code>srt://0.0.0.0:9000?mode=listener&latency=120</code>.</p>
+        </div>
+        <div class="card">
+          <div class="ico">2</div>
+          <h3>Recepción</h3>
+          <p>El monitor abre <code>mode=caller</code>, el puente demultiplexa el TS y MediaCodec
+          decodifica vídeo y audio. Las medidas salen de las estadísticas internas de libsrt.</p>
+        </div>
+        <div class="card">
+          <div class="ico">3</div>
+          <h3>Descubrimiento</h3>
+          <p>SRT no tiene descubrimiento propio. Las instancias de la app se anuncian por DNS-SD
+          y las demás fuentes se agregan con su dirección <code>srt://host:puerto</code>.</p>
+        </div>
+      </div>
+
+      <div class="notice">
+        Para recibir la señal en un equipo con FFmpeg:
+        <pre><code>ffplay "srt://IP_DEL_TELEFONO:9000?mode=caller&amp;latency=120"</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="compatibilidad">
+    <div class="wrap">
+      <h2>Compatibilidad Android</h2>
+      <p class="section-lead">Requisitos del dispositivo, de la red y del software receptor.</p>
+      <table>
+        <tbody>
+          <tr><td>Sistema operativo</td><td>Android 8.0 (API 26) o superior. Compilado contra Android 14 (API 34). El audio del sistema necesita Android 10 o superior.</td></tr>
+          <tr><td>Arquitectura</td><td>arm64-v8a.</td></tr>
+          <tr><td>Permisos</td><td>Cámara, micrófono, red local y captura de pantalla (MediaProjection, con confirmación del sistema cada vez que se inicia).</td></tr>
+          <tr><td>Latencia</td><td>120 ms por defecto. El receptor debe usar una latencia igual o mayor para aprovechar la recuperación de paquetes.</td></tr>
+          <tr><td>Cifrado</td><td>No incluido en esta compilación: libsrt se compila sin OpenSSL (<code>ENABLE_ENCRYPTION=OFF</code>).</td></tr>
+          <tr><td>Receptores</td><td>VLC, FFmpeg (ffplay/ffmpeg), OBS con salida SRT, srt-live-transmit y decodificadores con entrada SRT.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="instalar">
+    <div class="wrap">
+      <h2>Instalar el APK</h2>
+      <p class="section-lead">Es una instalación directa, fuera de Google Play.</p>
+      <div class="steps">
+        <div class="step"><p><b>Descarga el APK</b> desde el botón de arriba, en el propio teléfono o tablet.</p></div>
+        <div class="step"><p><b>Permite la instalación</b> desde el navegador o el explorador de archivos cuando Android lo pida (Ajustes → Aplicaciones → Acceso especial → Instalar apps desconocidas).</p></div>
+        <div class="step"><p><b>Abre SRT For Android</b> y concede cámara y micrófono. En <b>Red SRT</b> revisa la dirección de salida; en <b>Monitor</b> escribe la dirección <code>srt://IP:PUERTO?mode=caller</code> de la fuente que quieras ver.</p></div>
+        <div class="step"><p><b>Recibe la señal</b> en VLC, FFmpeg u OBS apuntando a <code>srt://IP_DEL_TELEFONO:9000?mode=caller&amp;latency=120</code>.</p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>SRT es un proyecto open source de Haivision (MPL-2.0). Esta aplicación usa libsrt y no está afiliada a Haivision. Más información en <a href="https://github.com/Haivision/srt" target="_blank" rel="noopener">Haivision/srt</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

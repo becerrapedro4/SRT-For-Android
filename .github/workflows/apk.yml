@@ -1,0 +1,40 @@
+name: Compilar APK de SRT For Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # No hay dependencias propietarias: libsrt (MPL-2.0) y el puente JNI
+      # viajan en el repositorio y CMake los compila con el NDK del runner.
+      - name: Compilar el APK de release
+        run: |
+          set -eux
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cd android
+          ./gradlew :srt:assembleRelease --no-daemon --console=plain
+
+      - name: Subir SRT For Android
+        uses: actions/upload-artifact@v4
+        with:
+          name: SRT-For-Android-apk
+          path: android/srt/build/outputs/apk/release/srt-release.apk
+          if-no-files-found: error
