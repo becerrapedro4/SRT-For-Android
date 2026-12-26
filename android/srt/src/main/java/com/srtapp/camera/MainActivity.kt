@@ -150,7 +150,6 @@ import com.srtapp.camera.media.MediaItem
 import com.srtapp.camera.media.MediaKind
 import com.srtapp.camera.media.MediaPlaylistPlayer
 import com.srtapp.camera.srt.SrtConfig
-import com.srtapp.camera.srt.SrtDiscovery
 import com.srtapp.camera.srt.SrtNative
 import com.srtapp.camera.srt.SrtReceiverController
 import com.srtapp.camera.srt.StreamStats
@@ -190,14 +189,9 @@ class MainActivity : ComponentActivity() {
         lastCrashText = CrashLog.take(this)?.let { CrashLog.summary(it) }
         // Si abrieron la app con «Abrir con SRT App», el archivo va a Multimedia.
         collectViewIntent(intent)
-        enableMulticast()
-        // Los datos móviles no pueden llevarse el multicast de SRT.
+        // Con datos móviles como red por defecto, los sockets SRT tienen que salir
+        // por la placa local (Wi-Fi o cable) para llegar a la LAN.
         bindToLocalNetwork(this)
-        // Las IPs extra guardadas entran antes de que una pestaña cree el finder.
-        SrtDiscovery.configure(
-            getSharedPreferences("srt_monitor", MODE_PRIVATE)
-                .getString("extra_ips", "").orEmpty()
-        )
         // Always keep screen on while camera or monitor is active
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
@@ -215,54 +209,13 @@ class MainActivity : ComponentActivity() {
         // Con la app abierta, conectar una cámara lleva a su pestaña.
         if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usbAttachSignal.intValue++
     }
-
-    /** SRT usa mDNS/multicast para descubrir fuentes: sin este lock el descubrimiento falla. */
-    private fun enableMulticast() {
-        MulticastLock.ensure(applicationContext)
-    }
-}
-
-/**
- * Lock de multicast de Android. Sin él el sistema filtra el multicast entrante y
- * el anuncio mDNS de la fuente SRT deja de llegar a los receptores (vMix), aunque
- * el monitor de la propia app la siga viendo por bucle local.
- *
- * Se guarda en un objeto: si el lock vive en una variable local, el recolector lo
- * libera al primer GC —por ejemplo al empezar una grabación— y el envío SRT
- * desaparece de la red sin ningún aviso.
- */
-private object MulticastLock {
-
-    private var lock: WifiManager.MulticastLock? = null
-
-    /** El sistema esta entregando multicast ahora mismo. */
-    val held: Boolean
-        get() = lock?.isHeld == true
-
-    /** Pide el lock una sola vez y lo conserva mientras viva la app. */
-    fun ensure(context: Context) {
-        if (lock?.isHeld == true) return
-        runCatching {
-            val wifi = context.applicationContext
-                .getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            lock = wifi.createMulticastLock("srt-app").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }
-    }
 }
 
 /**
  * Fija los sockets del proceso a una red local. Con datos móviles activos,
- * Android manda el multicast por la interfaz por defecto (la celular): el
- * anuncio SRT no llega a la LAN y el monitor solo encuentra las fuentes del
- * propio telefono, aunque la IP manual funcione por unicast.
- *
- * Se acepta cualquier placa local —Wi-Fi, Ethernet por adaptador USB-C o
- * tethering USB— y solo se fija cuando la red por defecto no es local. Antes se
- * exigía Wi-Fi: con el telefono en una LAN por cable el proceso quedaba atado a
- * una Wi-Fi ausente y las fuentes de esa red no aparecían.
+ * Android manda el tráfico por la interfaz por defecto (la celular) y el SRT no
+ * llega a la LAN. Se acepta cualquier placa local —Wi-Fi, Ethernet por adaptador
+ * USB-C o tethering USB— y solo se fija cuando la red por defecto no es local.
  */
 private var boundNetwork: Network? = null
 
@@ -289,29 +242,27 @@ private fun bindToLocalNetwork(context: Context): Boolean = runCatching {
     val local = manager.allNetworks.firstOrNull { network ->
         isLocalTransport(manager.getNetworkCapabilities(network))
     } ?: return@runCatching false
-    // Rebindeár cada dos segundos movía las tomas de libndi bajo sus pies y la
-    // hacía caer al volver a buscar fuentes: sólo se cambia si cambió la red.
+    // Sólo se cambia si cambió la red: rebindear en cada vuelta mueve los sockets
+    // bajo los pies de las fuentes al aire.
     if (boundNetwork == local) return@runCatching false
     manager.bindProcessToNetwork(local)
     boundNetwork = local
     true
 }.getOrDefault(false)
 
-/** Fija los sockets a una red local y rehace el finder si cambió la red. */
+/** Fija los sockets a una red local si cambió la red activa. */
 private fun ensureLocalBinding(context: Context) {
-    if (bindToLocalNetwork(context)) SrtDiscovery.restart()
+    bindToLocalNetwork(context)
 }
 
 /**
  * Red por la que sale la emisión: sin una placa local (Wi-Fi o cable) no hay SRT
- * en la LAN. El estado de multicast dice si Android esta entregando el anuncio
- * mDNS de las demas fuentes.
+ * en la LAN.
  */
 private data class LocalNetwork(
     val local: Boolean,
     val transport: String,
-    val address: String,
-    val multicast: Boolean
+    val address: String
 ) {
     val label: String
         get() {
@@ -370,8 +321,7 @@ private fun localNetwork(context: Context): LocalNetwork {
     return LocalNetwork(
         transport.isNotEmpty() || address.isNotBlank(),
         transport,
-        address,
-        MulticastLock.held
+        address
     )
 }
 
@@ -1051,11 +1001,8 @@ private fun CameraUi.cameraRequest(): CameraRequest = CameraRequest(
 /** Deja la cámara encendida en el visor aunque no se esté emitiendo. */
 private fun CameraUi.openPreview(lifecycleOwner: LifecycleOwner) {
     if (previewing) return
-    // Antes de crear los sockets de SRT, todo el proceso va por la Wi-Fi.
+    // Antes de crear los sockets de SRT, todo el proceso va por la red local.
     ensureLocalBinding(appContext)
-    // Si el lock se perdió (Wi-Fi reiniciado o un GC), se vuelve a pedir antes
-    // de abrir la cámara: sin él la fuente SRT no se anuncia en la red.
-    MulticastLock.ensure(appContext)
     session.onStatus = { status = it }
     session.onRecordingStarted = {
         recording = true
@@ -1091,8 +1038,8 @@ private fun CameraUi.start(lifecycleOwner: LifecycleOwner) {
     if (!running) {
         status = "No se pudo iniciar la emisión"
     } else {
-        // Si la salida no va por Wi-Fi, vMix no puede ver la fuente por más que
-        // la app diga que está emitiendo.
+        // Si la salida no va por una red local, el receptor no puede conectar por
+        // más que la app diga que está emitiendo.
         val net = localNetwork(appContext)
         status = "Enviando «$srtName» · ${net.label}"
     }
@@ -1285,18 +1232,14 @@ private fun CameraScreen(
         }
     }
 
-    // Una fuente SRT al aire sin Wi-Fi o con el multicast apagado no llega a
-    // ningún receptor: se avisa de forma fija para que no parezca que sale.
+    // Una fuente SRT al aire sin red local no llega a ningún receptor: se avisa
+    // de forma fija para que no parezca que sale.
     LaunchedEffect(camera.running) {
         while (camera.running) {
-            // Si el lock se perdió, se recupera antes de avisar: el aviso es
-            // para cuando de verdad no hay red o no hay multicast.
-            MulticastLock.ensure(context)
             val net = withContext(Dispatchers.IO) { localNetwork(context) }
             netWarning = when {
                 !net.local -> "SRT al aire sin red local: la fuente no llega a la LAN"
-                !net.multicast -> "SRT al aire sin multicast: nadie puede descubrir la fuente"
-                net.address.isBlank() -> "SRT al aire sin dirección de red: no puede anunciarse"
+                net.address.isBlank() -> "SRT al aire sin dirección de red"
                 else -> null
             }
             delay(2000)
@@ -3126,7 +3069,7 @@ private fun MenuSheet(
                 MenuEntry(
                     icon = DockIcon.HIDE,
                     title = "Monitor SRT",
-                    subtitle = "Ver las fuentes SRT de la red",
+                    subtitle = "Recibir un flujo SRT por IP y puerto",
                     selected = screen == Screen.MONITOR
                 ) { onSelect(Screen.MONITOR) }
                 MenuEntry(
@@ -3168,7 +3111,7 @@ private fun MenuSheet(
                 MenuEntry(
                     icon = DockIcon.SETTINGS,
                     title = "Red SRT",
-                    subtitle = "Dirección de salida, latencia y descubrimiento",
+                    subtitle = "IP, puerto, modo y latencia de salida",
                     selected = screen == Screen.DISCOVERY
                 ) { onSelect(Screen.DISCOVERY) }
                 MenuEntry(
@@ -3605,7 +3548,6 @@ private fun ScreenTab(onMenu: () -> Unit) {
 private fun MonitorTab(onMenu: () -> Unit) {
     val scope = rememberCoroutineScope()
     val receiver = remember { SrtReceiverController() }
-    var sources by remember { mutableStateOf(emptyList<SrtSource>()) }
     var playing by remember { mutableStateOf<SrtSource?>(null) }
     var frame by remember { mutableStateOf<Bitmap?>(null) }
     var audio by remember { mutableStateOf(true) }
@@ -3614,29 +3556,30 @@ private fun MonitorTab(onMenu: () -> Unit) {
     var clean by rememberSaveable { mutableStateOf(false) }
     var cleanHint by remember { mutableStateOf(false) }
     var stats by remember { mutableStateOf(StreamStats()) }
-    var proxy by remember { mutableStateOf(false) }
-    // Caudal medido con el flujo completo, para decir en pantalla cuánto baja el proxy.
-    var nativeMbps by remember { mutableStateOf(0f) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "")) }
     var guides by remember { mutableIntStateOf(0) }
     val activity = LocalContext.current as? Activity
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("srt_monitor", Context.MODE_PRIVATE) }
+    // SRT no tiene descubrimiento: la fuente se escribe como IP, puerto y modo.
+    var host by remember { mutableStateOf(prefs.getString("host", "").orEmpty()) }
+    var port by remember {
+        mutableStateOf(prefs.getString("port", "9000").orEmpty().ifBlank { "9000" })
+    }
+    var listener by remember { mutableStateOf(prefs.getBoolean("listener", false)) }
+    var latency by remember {
+        mutableStateOf(prefs.getString("latency", "120").orEmpty().ifBlank { "120" })
+    }
     // Resolución de recepción SRT: 0 = la de la fuente, o el alto máximo pedido.
     // El hilo de recepción lee el valor atómico, sin depender de la instantánea de Compose.
     val rxHeightLimit = remember {
         java.util.concurrent.atomic.AtomicInteger(prefs.getInt("srt_rx_height", 0))
     }
     var rxHeight by remember { mutableIntStateOf(rxHeightLimit.get()) }
-    var manualIps by remember {
-        mutableStateOf(prefs.getStringSet("ips", emptySet())?.sorted().orEmpty())
-    }
-    var newIp by remember { mutableStateOf("") }
+
     val openSource: (SrtSource) -> Unit = { chosen ->
         playing = chosen
-        // 720p/540p piden además el flujo proxy: sin eso sólo bajarían los píxeles
-        // del teléfono y el caudal de red seguiría siendo el de la fuente.
-        val reduced = proxy || rxHeightLimit.get() != 0
+        val reduced = rxHeightLimit.get() != 0
         receiver.start(
             scope = scope,
             source = chosen,
@@ -3647,14 +3590,32 @@ private fun MonitorTab(onMenu: () -> Unit) {
                 frame = bitmap
                 frameSeq++
             },
-            onStats = { values ->
-                stats = values
-                if (!reduced && values.fps > 1f) nativeMbps = values.mbps
-            }
+            onStats = { values -> stats = values }
         )
     }
 
-    /** Reabre la fuente para que el cambio de resolución y de proxy valga ya. */
+    /** Toma los campos de la pantalla, los guarda y abre la dirección SRT. */
+    val startPlayback: () -> Unit = {
+        val cleanHost = host.trim().ifEmpty {
+            if (listener) SrtConfig.DEFAULT_HOST else "127.0.0.1"
+        }
+        val cleanPort = port.trim().toIntOrNull()?.coerceIn(1, 65535) ?: SrtConfig.DEFAULT_PORT
+        val cleanLatency = latency.trim().toIntOrNull()?.coerceIn(20, 8000)
+            ?: SrtConfig.DEFAULT_LATENCY
+        host = cleanHost
+        port = cleanPort.toString()
+        latency = cleanLatency.toString()
+        prefs.edit()
+            .putString("host", cleanHost)
+            .putString("port", cleanPort.toString())
+            .putBoolean("listener", listener)
+            .putString("latency", cleanLatency.toString())
+            .apply()
+        val built = SrtConfig.buildUrl(cleanHost, cleanPort, listener, cleanLatency)
+        openSource(SrtSource("SRT $cleanHost:$cleanPort", "", built))
+    }
+
+    /** Reabre la fuente para que el cambio de resolución valga ya. */
     val reconnectSource: () -> Unit = {
         playing?.let { current ->
             receiver.stop()
@@ -3689,28 +3650,27 @@ private fun MonitorTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        // Las IPs extra se aplican al abrir la app y desde «Descubrimiento».
-        SrtDiscovery.start()
         while (true) {
-            // Con datos móviles activos los sockets del proceso tienen que
-            // quedar en una placa local o el anuncio de las fuentes no llega.
+            // Con datos móviles activos los sockets tienen que quedar en una placa
+            // local (Wi-Fi o cable) para ver la LAN.
             withContext(Dispatchers.IO) { ensureLocalBinding(context) }
-            // La búsqueda corre en su propio hilo: acá sólo se lee lo último
-            // encontrado, sin esperas que vacíen la lista.
-            sources = SrtDiscovery.sources()
-            MulticastLock.ensure(context)
             net = withContext(Dispatchers.IO) { localNetwork(context) }
-            delay(800)
+            delay(1500)
         }
     }
     DisposableEffect(Unit) {
         onDispose {
             monitorClean.value = false
             receiver.stop()
-            // El finder es compartido y no se destruye: cerrarlo con una
-            // búsqueda en vuelo hacía caer libndi en su propio hilo.
         }
     }
+
+    val previewUrl = SrtConfig.buildUrl(
+        host.trim().ifEmpty { if (listener) SrtConfig.DEFAULT_HOST else "127.0.0.1" },
+        port.trim().toIntOrNull()?.coerceIn(1, 65535) ?: SrtConfig.DEFAULT_PORT,
+        listener,
+        latency.trim().toIntOrNull()?.coerceIn(20, 8000) ?: SrtConfig.DEFAULT_LATENCY
+    )
 
     Column(Modifier.fillMaxSize()) {
         if (!fullscreen && !clean && !pipActive.value) TopBar(
@@ -3833,24 +3793,12 @@ private fun MonitorTab(onMenu: () -> Unit) {
                     GlassPanel {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Fuentes en la red",
+                                "Conexión SRT",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = SrtGlass.Text,
                                 modifier = Modifier.weight(1f)
                             )
                             GlassChip("Audio", audio) { audio = !audio }
-                            GlassChip("Proxy", proxy || rxHeight != 0) {
-                                if (proxy || rxHeight != 0) {
-                                    // Apagar el proxy devuelve la fuente a su flujo completo.
-                                    proxy = false
-                                    rxHeight = 0
-                                    rxHeightLimit.set(0)
-                                    prefs.edit().putInt("srt_rx_height", 0).apply()
-                                } else {
-                                    proxy = true
-                                }
-                                reconnectSource()
-                            }
                             GlassChip(
                                 when (guides) {
                                     0 -> "Guías"
@@ -3862,6 +3810,164 @@ private fun MonitorTab(onMenu: () -> Unit) {
                                 guides > 0
                             ) { guides = (guides + 1) % 5 }
                         }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x33FFFFFF))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                if (host.isEmpty()) {
+                                    Text(
+                                        "IP o host, p. ej. 192.168.1.20",
+                                        fontSize = 11.sp,
+                                        color = SrtGlass.Muted
+                                    )
+                                }
+                                androidx.compose.foundation.text.BasicTextField(
+                                    value = host,
+                                    onValueChange = { host = it },
+                                    singleLine = true,
+                                    textStyle = androidx.compose.ui.text.TextStyle(
+                                        color = SrtGlass.Text,
+                                        fontSize = 13.sp
+                                    ),
+                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                        SrtGlass.AccentBright
+                                    )
+                                )
+                            }
+                        }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x33FFFFFF))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                if (port.isEmpty()) {
+                                    Text("Puerto 9000", fontSize = 11.sp, color = SrtGlass.Muted)
+                                }
+                                androidx.compose.foundation.text.BasicTextField(
+                                    value = port,
+                                    onValueChange = { value ->
+                                        port = value.filter { it.isDigit() }.take(5)
+                                    },
+                                    singleLine = true,
+                                    textStyle = androidx.compose.ui.text.TextStyle(
+                                        color = SrtGlass.Text,
+                                        fontSize = 13.sp
+                                    ),
+                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                        SrtGlass.AccentBright
+                                    )
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x33FFFFFF))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                if (latency.isEmpty()) {
+                                    Text("Latencia 120 ms", fontSize = 11.sp, color = SrtGlass.Muted)
+                                }
+                                androidx.compose.foundation.text.BasicTextField(
+                                    value = latency,
+                                    onValueChange = { value ->
+                                        latency = value.filter { it.isDigit() }.take(4)
+                                    },
+                                    singleLine = true,
+                                    textStyle = androidx.compose.ui.text.TextStyle(
+                                        color = SrtGlass.Text,
+                                        fontSize = 13.sp
+                                    ),
+                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                        SrtGlass.AccentBright
+                                    )
+                                )
+                            }
+                        }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "Modo",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SrtGlass.Muted
+                            )
+                            GlassChip("Conectar", !listener) { listener = false }
+                            GlassChip("Escuchar", listener) { listener = true }
+                        }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlassChip("Reproducir", playing != null, enabled = playing == null) {
+                                startPlayback()
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            GlassChip("Parar", false, enabled = playing != null) {
+                                receiver.stop()
+                                playing = null
+                                frame = null
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (listener) "Espera al emisor" else "Llama al emisor",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SrtGlass.Muted
+                            )
+                        }
+
+                        Text(
+                            "Dirección: $previewUrl",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (playing != null) SrtGlass.AccentBright else SrtGlass.Muted,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                        Text(
+                            (if (listener) {
+                                "Escuchar: la app abre el puerto y espera a que un emisor " +
+                                    "(FFmpeg, OBS, VLC o esta app) se conecte a este teléfono."
+                            } else {
+                                "Conectar: la app llama al emisor que escucha en esa IP y " +
+                                    "puerto (esta app en otro teléfono, o FFmpeg, VLC u OBS en " +
+                                    "modo listener)."
+                            }) + when {
+                                !net.local ->
+                                    " Estás en datos móviles: conectate a la misma red que el emisor."
+                                net.address.isNotBlank() ->
+                                    " Tu IP en la red: ${net.address}."
+                                else -> ""
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SrtGlass.Muted
+                        )
 
                         Row(
                             Modifier
@@ -3881,9 +3987,6 @@ private fun MonitorTab(onMenu: () -> Unit) {
                                     GlassChip(option.second, rxHeight == option.first) {
                                         rxHeight = option.first
                                         rxHeightLimit.set(option.first)
-                                        // Bajar resolución también pide el flujo proxy al
-                                        // emisor, así que el caudal de red baja de verdad.
-                                        proxy = option.first != 0
                                         prefs.edit()
                                             .putInt("srt_rx_height", option.first)
                                             .apply()
@@ -3891,194 +3994,16 @@ private fun MonitorTab(onMenu: () -> Unit) {
                                     }
                                 }
                         }
-                        val reducedRx = proxy || rxHeight != 0
                         Text(
                             when (rxHeight) {
-                                720 -> "720p: el visor mueve el 44 % de los píxeles de un " +
-                                    "cuadro 1080p."
-                                540 -> "540p: el visor mueve el 25 % de los píxeles de un " +
-                                    "cuadro 1080p."
-                                else -> "Nativa: el cuadro llega al tamaño de la fuente."
-                            } + " " + when {
-                                !reducedRx ->
-                                    "Sin proxy llega el flujo completo de la fuente, con todo " +
-                                        "su caudal de red."
-                                nativeMbps > 0.2f && stats.mbps > 0.05f ->
-                                    "Con proxy el emisor manda su flujo reducido: el caudal " +
-                                        "real bajó de " + String.format("%.1f", nativeMbps) +
-                                        " Mb/s a " + String.format("%.1f", stats.mbps) + " Mb/s (" +
-                                        "−" + ((1f - stats.mbps / nativeMbps) * 100f)
-                                            .coerceIn(0f, 100f).toInt() + " %)."
-                                else ->
-                                    "Con proxy el emisor manda su flujo reducido, normalmente " +
-                                        "un tercio del caudal o menos; ahora llegan " +
-                                        String.format("%.1f", stats.mbps) + " Mb/s. Si la " +
-                                        "fuente no publica proxy, SRT entrega el flujo completo."
-                            },
+                                720 -> "720p: el visor reduce el cuadro a 720p en el teléfono."
+                                540 -> "540p: el visor reduce el cuadro a 540p en el teléfono."
+                                else -> "Nativa: el visor usa la resolución completa del flujo."
+                            } + " SRT entrega el flujo completo: la reducción es sólo del visor, " +
+                                "para gastar menos CPU.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SrtGlass.Muted
                         )
-
-                        if (sources.isEmpty()) {
-                            Text(
-                                if (!net.local) {
-                                    "Estás en datos móviles: conectate a la misma red que la " +
-                                        "PC (Wi-Fi o cable) para ver sus fuentes SRT."
-                                } else {
-                                    "Buscando fuentes SRT en " +
-                                        net.address.ifBlank { "la red local" } +
-                                        "… revisá que la PC esté en esa misma red y que el " +
-                                        "multicast no esté bloqueado."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SrtGlass.Muted
-                            )
-                        }
-                        Text(
-                            net.label + " · multicast " +
-                                if (net.multicast) "activo" else "apagado",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SrtGlass.Muted
-                        )
-
-                        sources.forEach { source ->
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .glassSurface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        fillAlpha = 0.08f,
-                                        elevation = 4
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        source.name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = SrtGlass.Text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        source.url,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = SrtGlass.Muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (playing?.fullName == source.fullName) {
-                                    TextButton(onClick = {
-                                        receiver.stop()
-                                        playing = null
-                                        frame = null
-                                    }) {
-                                        Text("Parar", color = SrtGlass.AccentBright)
-                                    }
-                                } else {
-                                    TextButton(onClick = { openSource(source) }) {
-                                        Text("Ver", color = SrtGlass.AccentBright)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0x33FFFFFF))
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        ) {
-                            if (newIp.isEmpty()) {
-                                Text(
-                                    "URL SRT, p. ej. srt://192.168.1.20:9000?mode=caller",
-                                    fontSize = 11.sp,
-                                    color = SrtGlass.Muted
-                                )
-                            }
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = newIp,
-                                onValueChange = { newIp = it },
-                                singleLine = true,
-                                textStyle = androidx.compose.ui.text.TextStyle(
-                                    color = SrtGlass.Text,
-                                    fontSize = 13.sp
-                                ),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
-                                    SrtGlass.AccentBright
-                                )
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        GlassChip("Añadir IP", false, newIp.isNotBlank()) {
-                            val address = SrtConfig.receiverUrl(newIp.trim())
-                            val updated = (manualIps + address).distinct().sorted()
-                            manualIps = updated
-                            prefs.edit().putStringSet("ips", updated.toSet()).apply()
-                            newIp = ""
-                        }
-                    }
-
-                    Text(
-                        "SRT no tiene descubrimiento propio: las direcciones escritas acá y las fuentes de la app anunciadas por DNS-SD aparecen arriba. La dirección de salida se cambia en «Red SRT».",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SrtGlass.Muted
-                    )
-
-                    manualIps.forEach { address ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .glassSurface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    fillAlpha = 0.08f,
-                                    elevation = 4
-                                )
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "SRT $address",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = SrtGlass.Text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    "Fuente manual",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SrtGlass.Muted
-                                )
-                            }
-                            if (playing?.url == address) {
-                                TextButton(onClick = {
-                                    receiver.stop()
-                                    playing = null
-                                    frame = null
-                                }) {
-                                    Text("Parar", color = SrtGlass.AccentBright)
-                                }
-                            } else {
-                                TextButton(onClick = {
-                                    openSource(SrtSource("SRT $address", "", address))
-                                }) {
-                                    Text("Ver", color = SrtGlass.AccentBright)
-                                }
-                            }
-                            TextButton(onClick = {
-                                val updated = manualIps - address
-                                manualIps = updated
-                                prefs.edit().putStringSet("ips", updated.toSet()).apply()
-                            }) {
-                                Text("Quitar", color = SrtGlass.Muted)
-                            }
-                        }
                     }
 
                     if (playing != null) {
@@ -4986,9 +4911,10 @@ private fun SrtSettingsTab(
                     }
                 }
                 Text(
-                    "Nombre con el que se anuncia la cámara en la red. La dirección SRT " +
-                        "de salida se configura una sola vez en «Red SRT»; si la fuente está " +
-                        "al aire, la emisión se reinicia unos segundos al aplicar el nombre.",
+                    "Nombre con el que se muestra la fuente en la app y en las " +
+                        "notificaciones. La dirección SRT de salida (host, puerto, modo y " +
+                        "latencia) se configura en «Red SRT»; si la fuente está al aire, la " +
+                        "emisión se reinicia unos segundos al aplicar el nombre.",
                     style = MaterialTheme.typography.labelSmall,
                     color = SrtGlass.Muted
                 )
@@ -5180,8 +5106,7 @@ private fun RouterTab(onMenu: () -> Unit) {
     val infos = remember {
         mutableStateListOf(*List(saved.size) { RouteInfo() }.toTypedArray())
     }
-    var sources by remember { mutableStateOf(emptyList<SrtSource>()) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "")) }
     var active by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var newSource by remember { mutableStateOf("") }
@@ -5270,7 +5195,6 @@ private fun RouterTab(onMenu: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
-        SrtDiscovery.start()
         // Las salidas que ya tenían fuente vuelven al aire solas al abrir la app.
         names.indices.forEach { index ->
             val source = chosen[index]
@@ -5280,10 +5204,8 @@ private fun RouterTab(onMenu: () -> Unit) {
         }
         while (true) {
             withContext(Dispatchers.IO) { ensureLocalBinding(context) }
-            sources = SrtDiscovery.sources()
-            MulticastLock.ensure(context)
             net = withContext(Dispatchers.IO) { localNetwork(context) }
-            delay(800)
+            delay(1500)
         }
     }
 
@@ -5523,53 +5445,13 @@ private fun RouterTab(onMenu: () -> Unit) {
                         color = SrtGlass.Muted
                     )
                 }
-                if (sources.isEmpty() && manualSources.isEmpty()) {
+                if (manualSources.isEmpty()) {
                     Text(
-                        "Escribí la dirección de la fuente o esperá el anuncio de otra " +
-                            "instancia de la app en " + net.address.ifBlank { "la red local" } + ".",
+                        "Escribí la dirección SRT de la fuente (por ejemplo " +
+                            "srt://192.168.1.20:9000?mode=caller&latency=120) y tocá «Añadir».",
                         style = MaterialTheme.typography.bodySmall,
                         color = SrtGlass.Muted
                     )
-                }
-                sources.forEach { source ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .glassSurface(
-                                shape = RoundedCornerShape(16.dp),
-                                fillAlpha = 0.08f,
-                                elevation = 4
-                            )
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                source.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = SrtGlass.Text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                if (chosen[active]?.url == source.url) {
-                                    "ya está en la salida ${active + 1}"
-                                } else {
-                                    source.url
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SrtGlass.Muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        TextButton(onClick = {
-                            rememberSource(source.url)
-                            assign(source)
-                        }) {
-                            Text("Asignar", color = SrtGlass.AccentBright)
-                        }
-                    }
                 }
                 manualSources.forEach { address ->
                     Row(
@@ -5648,8 +5530,7 @@ private fun RouterTab(onMenu: () -> Unit) {
                     }
                 }
                 Text(
-                    net.label + " · multicast " +
-                        if (net.multicast) "activo" else "apagado",
+                    net.label,
                     style = MaterialTheme.typography.labelSmall,
                     color = SrtGlass.Muted
                 )
@@ -5668,23 +5549,23 @@ private fun RouterTab(onMenu: () -> Unit) {
 // ------------------------------------------------------------------ red SRT ---
 
 /**
- * Red SRT: dirección de salida de la app, placa local que se usa y cómo se
- * encuentran las fuentes. SRT no tiene servidor de descubrimiento; la app
- * anuncia sus emisores por DNS-SD y el resto de equipos se conectan con la
- * dirección manual.
+ * Red SRT: parámetros con los que la app emite (host, puerto, modo y latencia).
+ * SRT no tiene descubrimiento: cada receptor se conecta a esta dirección.
  */
 @Composable
 private fun DiscoveryTab(onMenu: () -> Unit) {
     val context = LocalContext.current
-    var draft by remember { mutableStateOf(SrtConfig.url) }
-    var net by remember { mutableStateOf(LocalNetwork(false, "", "", false)) }
+    var host by remember { mutableStateOf(SrtConfig.host) }
+    var port by remember { mutableStateOf(SrtConfig.port.toString()) }
+    var listener by remember { mutableStateOf(SrtConfig.listener) }
+    var latency by remember { mutableStateOf(SrtConfig.latencyMs.toString()) }
+    var net by remember { mutableStateOf(LocalNetwork(false, "", "")) }
     var version by remember { mutableStateOf("") }
     var saved by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         while (true) {
             withContext(Dispatchers.IO) { ensureLocalBinding(context) }
-            MulticastLock.ensure(context)
             net = withContext(Dispatchers.IO) { localNetwork(context) }
             if (version.isEmpty()) {
                 version = withContext(Dispatchers.IO) {
@@ -5694,6 +5575,13 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
             delay(1200)
         }
     }
+
+    val previewUrl = SrtConfig.buildUrl(
+        host.trim().ifEmpty { if (listener) SrtConfig.DEFAULT_HOST else "127.0.0.1" },
+        port.trim().toIntOrNull()?.coerceIn(1, 65535) ?: SrtConfig.DEFAULT_PORT,
+        listener,
+        latency.trim().toIntOrNull()?.coerceIn(20, 8000) ?: SrtConfig.DEFAULT_LATENCY
+    )
 
     Column(Modifier.fillMaxSize()) {
         TopBar(
@@ -5723,14 +5611,18 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
                     color = SrtGlass.Text
                 )
                 Text(
-                    "Dirección donde publican la cámara, la pantalla, el audio, la " +
-                        "multimedia y la cámara USB. Con mode=listener la app escucha; con " +
-                        "mode=caller se conecta a un servidor SRT (por ejemplo un " +
-                        "srt-live-transmit o un receptor de la red).",
+                    "Dirección que usan la cámara, la pantalla, el audio, la multimedia " +
+                        "y la cámara USB para emitir. Se arma con host, puerto, modo y " +
+                        "latencia, como cualquier dirección SRT.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SrtGlass.Muted
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Box(
                         Modifier
                             .weight(1f)
@@ -5738,17 +5630,17 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
                             .background(Color(0x33FFFFFF))
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
-                        if (draft.isEmpty()) {
+                        if (host.isEmpty()) {
                             Text(
-                                "srt://0.0.0.0:9000?mode=listener&latency=120",
+                                "Host o IP (0.0.0.0 escucha en todas)",
                                 fontSize = 11.sp,
                                 color = SrtGlass.Muted
                             )
                         }
                         androidx.compose.foundation.text.BasicTextField(
-                            value = draft,
+                            value = host,
                             onValueChange = {
-                                draft = it
+                                host = it
                                 saved = false
                             },
                             singleLine = true,
@@ -5761,62 +5653,162 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
                             )
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    GlassChip("Aplicar", false) {
-                        SrtConfig.set(context, draft)
-                        draft = SrtConfig.url
-                        saved = true
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (port.isEmpty()) {
+                            Text("Puerto 9000", fontSize = 11.sp, color = SrtGlass.Muted)
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = port,
+                            onValueChange = {
+                                port = it.filter { c -> c.isDigit() }.take(5)
+                                saved = false
+                            },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = SrtGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                SrtGlass.AccentBright
+                            )
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x33FFFFFF))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (latency.isEmpty()) {
+                            Text("Latencia 120 ms", fontSize = 11.sp, color = SrtGlass.Muted)
+                        }
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = latency,
+                            onValueChange = {
+                                latency = it.filter { c -> c.isDigit() }.take(4)
+                                saved = false
+                            },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = SrtGlass.Text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                SrtGlass.AccentBright
+                            )
+                        )
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        "Modo",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SrtGlass.Muted
+                    )
+                    GlassChip("Escuchar (listener)", listener) {
+                        listener = true
+                        saved = false
+                    }
+                    GlassChip("Conectar (caller)", !listener) {
+                        listener = false
+                        saved = false
                     }
                 }
                 Text(
-                    if (saved) {
-                        "Los emisores que estén al aire toman la dirección al reiniciarse."
+                    previewUrl,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SrtGlass.AccentBright,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlassChip("Aplicar", false, enabled = !saved) {
+                        SrtConfig.set(
+                            context,
+                            host,
+                            port.trim().toIntOrNull() ?: SrtConfig.DEFAULT_PORT,
+                            listener,
+                            latency.trim().toIntOrNull() ?: SrtConfig.DEFAULT_LATENCY
+                        )
+                        host = SrtConfig.host
+                        port = SrtConfig.port.toString()
+                        listener = SrtConfig.listener
+                        latency = SrtConfig.latencyMs.toString()
+                        saved = true
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (saved) {
+                            "Los emisores que estén al aire toman la dirección al reiniciarse."
+                        } else {
+                            "Cambios sin aplicar."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (saved) SrtGlass.Muted else SrtGlass.AccentBright
+                    )
+                }
+                Text(
+                    if (listener) {
+                        "Escuchar: la app abre el puerto y espera al receptor. El receptor " +
+                            "se conecta con srt://IP-del-telefono:$port?mode=caller&latency=" +
+                            "$latency (VLC, FFmpeg, OBS o esta app en el monitor)."
                     } else {
-                        "Cambios sin aplicar."
+                        "Conectar: la app llama al receptor que escucha en $host:$port. " +
+                            "El receptor tiene que estar en modo listener, como " +
+                            "srt-live-transmit o el monitor de esta app."
                     },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (saved) SrtGlass.Muted else SrtGlass.AccentBright
-                )
-                Text(
-                    "Latencia SRT: ${SrtConfig.latencyMs} ms",
                     style = MaterialTheme.typography.bodySmall,
-                    color = SrtGlass.Text
-                )
-                Text(
-                    "El receptor tiene que usar una latencia igual o mayor: es el " +
-                        "tiempo que SRT guarda para recuperar paquetes perdidos.",
-                    style = MaterialTheme.typography.labelSmall,
                     color = SrtGlass.Muted
                 )
             }
 
             GlassPanel(title = "Red local") {
                 Text(
-                    net.label + " · multicast " +
-                        if (net.multicast) "activo" else "apagado",
+                    net.label,
                     style = MaterialTheme.typography.bodyMedium,
                     color = SrtGlass.Text
                 )
                 Text(
                     "SRT sale por la placa local del teléfono —Wi-Fi, Ethernet por USB-C " +
                         "o tethering USB—. Si el receptor no conecta, revisá que esté en la " +
-                        "misma red y que el puerto no esté bloqueado.",
+                        "misma red y que el puerto UDP no esté bloqueado.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SrtGlass.Muted
                 )
             }
 
-            GlassPanel(title = "Cómo se encuentran las fuentes") {
+            GlassPanel(title = "SRT") {
                 Text(
-                    "SRT no anuncia fuentes por sí solo: no tiene descubrimiento. Las " +
-                        "instancias de SRT For Android se anuncian entre ellas por DNS-SD " +
-                        "(tipo _srt._udp) para que aparezcan en el monitor y en el router.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SrtGlass.Muted
-                )
-                Text(
-                    "Para VLC, FFmpeg, OBS o un receptor de hardware, escribí su dirección " +
-                        "en «Añadir» del monitor: srt://IP:PUERTO?mode=caller&latency=120.",
+                    "SRT no tiene descubrimiento: no hay anuncios ni búsqueda de fuentes. " +
+                        "Cada extremo se conecta con la dirección srt://host:puerto y el modo " +
+                        "(caller o listener). La latencia es el tiempo que SRT guarda para " +
+                        "recuperar paquetes perdidos; el receptor debe usar una latencia " +
+                        "igual o mayor.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SrtGlass.Muted
                 )
@@ -5829,7 +5821,6 @@ private fun DiscoveryTab(onMenu: () -> Unit) {
         }
     }
 }
-
 
 // -------------------------------------------------------------- cámara USB --
 

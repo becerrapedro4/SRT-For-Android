@@ -33,12 +33,6 @@ class SrtSender(
     val isValid: Boolean
         get() = handle != 0L
 
-    init {
-        if (handle != 0L && SrtConfig.isListener(url)) {
-            SrtNative.advertise(name, SrtConfig.port(url))
-        }
-    }
-
     @Synchronized
     fun sendVideo(rgba: ByteArray, width: Int, height: Int, fps: Int) {
         if (closed || handle == 0L || width <= 0 || height <= 0) return
@@ -84,10 +78,7 @@ class SrtSender(
         video = null
         audio?.close()
         audio = null
-        if (handle != 0L) {
-            if (SrtConfig.isListener(url)) SrtNative.stopAdvertise(name)
-            SrtNative.senderDestroy(handle)
-        }
+        if (handle != 0L) SrtNative.senderDestroy(handle)
     }
 }
 

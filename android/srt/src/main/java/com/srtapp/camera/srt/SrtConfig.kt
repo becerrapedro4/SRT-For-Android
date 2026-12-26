@@ -3,11 +3,15 @@ package com.srtapp.camera.srt
 import android.content.Context
 
 /**
- * Salida SRT de la app: la dirección donde escucha el emisor y que comparten
- * cámara, pantalla, multimedia, audio y cámara USB.
+ * Salida SRT de la app: la dirección donde escucha el emisor, el puerto, el modo
+ * (listener o caller) y la latencia que comparten cámara, pantalla, multimedia,
+ * audio y cámara USB.
  */
 object SrtConfig {
 
+    const val DEFAULT_HOST = "0.0.0.0"
+    const val DEFAULT_PORT = 9000
+    const val DEFAULT_LATENCY = 120
     const val DEFAULT_URL = "srt://0.0.0.0:9000?mode=listener&latency=120"
 
     private const val PREFS = "srt_output"
@@ -17,26 +21,57 @@ object SrtConfig {
         private set
 
     @Volatile
-    var latencyMs: Int = 120
+    var host: String = DEFAULT_HOST
+        private set
+
+    @Volatile
+    var port: Int = DEFAULT_PORT
+        private set
+
+    @Volatile
+    var listener: Boolean = true
+        private set
+
+    @Volatile
+    var latencyMs: Int = DEFAULT_LATENCY
         private set
 
     fun attach(context: Context) {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        url = prefs.getString("url", DEFAULT_URL).orEmpty()
-            .ifBlank { DEFAULT_URL }
-        latencyMs = prefs.getInt("latency", 120)
+        applyText(prefs.getString("url", DEFAULT_URL).orEmpty().ifBlank { DEFAULT_URL })
     }
 
     fun set(context: Context, value: String) {
         val clean = normalize(value)
-        url = clean
+        applyText(clean)
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString("url", clean)
-            .putInt("latency", latencyOf(clean))
+            .putInt("latency", latencyMs)
             .apply()
-        latencyMs = latencyOf(clean)
+    }
+
+    /** Arma la dirección SRT con los campos de la pantalla «Red SRT». */
+    fun set(context: Context, host: String, port: Int, listener: Boolean, latencyMs: Int) {
+        set(context, buildUrl(host, port, listener, latencyMs))
+    }
+
+    private fun applyText(value: String) {
+        url = value
+        host = hostOf(value)
+        port = port(value)
+        listener = isListener(value)
+        latencyMs = latencyOf(value)
+    }
+
+    /** Dirección SRT armada con host, puerto, modo y latencia. */
+    fun buildUrl(host: String, port: Int, listener: Boolean, latencyMs: Int): String {
+        val cleanHost = host.trim().ifEmpty { if (listener) DEFAULT_HOST else "127.0.0.1" }
+        val cleanPort = port.coerceIn(1, 65535)
+        val mode = if (listener) "listener" else "caller"
+        val latency = latencyMs.coerceIn(20, 8000)
+        return "srt://$cleanHost:$cleanPort?mode=$mode&latency=$latency"
     }
 
     /** Dirección válida: `srt://host:puerto` con parámetros opcionales. */
@@ -62,22 +97,30 @@ object SrtConfig {
         return text + (if (text.contains('?')) "&" else "?") + "mode=caller"
     }
 
-    /** Sólo el puerto, para el anuncio DNS-SD. */
+    /** Host de la dirección, sin el esquema ni los parámetros. */
+    fun hostOf(value: String = url): String {
+        val host = value.substringAfter("srt://").substringBefore('?').substringBefore('/')
+        return host.substringBeforeLast(':', if (host.contains(':')) host else "")
+            .ifBlank { DEFAULT_HOST }
+    }
+
+    /** Sólo el puerto de la dirección. */
     fun port(value: String = url): Int {
         val host = value.substringAfter("srt://").substringBefore('?').substringBefore('/')
-        return host.substringAfterLast(':', "").toIntOrNull() ?: 9000
+        return host.substringAfterLast(':', "").toIntOrNull()?.coerceIn(1, 65535) ?: DEFAULT_PORT
     }
 
     fun isListener(value: String = url): Boolean {
         val query = value.substringAfter('?', "")
         return query.split('&').any {
-            it.startsWith("mode=") && it.substringAfter('=').equals("listener", true)
+            it.startsWith("mode=") &&
+                it.substringAfter('=').equals("listener", true)
         }
     }
 
-    private fun latencyOf(value: String): Int {
+    fun latencyOf(value: String = url): Int {
         val query = value.substringAfter('?', "")
         return query.split('&').firstOrNull { it.startsWith("latency=") }
-            ?.substringAfter('=')?.toIntOrNull()?.coerceIn(20, 8000) ?: 120
+            ?.substringAfter('=')?.toIntOrNull()?.coerceIn(20, 8000) ?: DEFAULT_LATENCY
     }
 }

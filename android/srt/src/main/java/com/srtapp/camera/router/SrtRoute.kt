@@ -20,7 +20,7 @@ class SrtRoute(private val scope: CoroutineScope) {
 
     private var sender: SrtSender? = null
 
-    /** Nombre con el que la salida se anuncia en la red. */
+    /** Nombre con el que la app identifica la salida. */
     var outputName: String = ""
         private set
 

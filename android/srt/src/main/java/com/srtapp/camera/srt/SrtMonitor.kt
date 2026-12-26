@@ -24,140 +24,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
-/** Fuente SRT visible: anuncio DNS-SD o dirección escrita a mano. */
+/** Fuente SRT a recibir: nombre visible y dirección srt://host:puerto. */
 data class SrtSource(val name: String, val fullName: String, val url: String)
-
-/** Descubrimiento de fuentes SRT de la app en la red local. */
-class SrtFinder {
-
-    var extraIps: String = ""
-        private set
-
-    private var handle: Long = 0L
-
-    @Volatile
-    private var last: List<SrtSource> = emptyList()
-    private var emptyPolls = 0
-
-    val isAvailable: Boolean
-        @Synchronized get() = ensureHandle() != 0L
-
-    private fun ensureHandle(): Long {
-        if (handle == 0L) handle = SrtNative.findCreate(extraIps)
-        return handle
-    }
-
-    @Synchronized
-    fun sources(timeoutMs: Int = 600): List<SrtSource> {
-        if (ensureHandle() == 0L) return last
-        val raw = SrtNative.findSources(handle, timeoutMs) ?: return last
-        val parsed = raw.map { entry ->
-            val parts = entry.split('\t')
-            SrtSource(
-                name = parts.firstOrNull()?.substringAfterLast('(', parts.first())?.trimEnd(')')
-                    ?: parts.first(),
-                fullName = parts.firstOrNull().orEmpty(),
-                url = parts.getOrNull(1).orEmpty()
-            )
-        }
-        if (parsed.isEmpty()) {
-            emptyPolls++
-            if (emptyPolls < 3) return last
-            last = emptyList()
-        } else {
-            emptyPolls = 0
-            last = parsed
-        }
-        return last
-    }
-
-    @Synchronized
-    fun restart(newExtraIps: String = extraIps) {
-        if (handle != 0L) {
-            SrtNative.findDestroy(handle)
-            handle = 0L
-        }
-        extraIps = newExtraIps
-        handle = SrtNative.findCreate(extraIps)
-        last = emptyList()
-        emptyPolls = 0
-    }
-
-    @Synchronized
-    fun close() {
-        if (handle != 0L) {
-            SrtNative.findDestroy(handle)
-            handle = 0L
-        }
-        last = emptyList()
-        emptyPolls = 0
-    }
-}
-
-/** Descubrimiento continuo compartido por el monitor y el router. */
-object SrtDiscovery {
-
-    private val finder = SrtFinder()
-
-    @Volatile
-    private var current: List<SrtSource> = emptyList()
-
-    @Volatile
-    private var started = false
-
-    @Volatile
-    private var restartRequested = false
-
-    @Volatile
-    private var extraIps = ""
-
-    fun configure(ips: String) {
-        val clean = ips.split(',', ';', '\n', ' ', '\t')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(",")
-        if (clean == extraIps) return
-        extraIps = clean
-        if (started) restartRequested = true
-    }
-
-    private var thread: Thread? = null
-
-    fun sources(): List<SrtSource> = current
-
-    @Synchronized
-    fun start() {
-        if (started) return
-        started = true
-        val worker = Thread {
-            while (started) {
-                if (restartRequested) {
-                    restartRequested = false
-                    runCatching { finder.restart(extraIps) }
-                }
-                current = finder.sources(900)
-                runCatching { Thread.sleep(100) }
-            }
-        }
-        worker.name = "srt-discovery"
-        worker.isDaemon = true
-        worker.priority = Thread.NORM_PRIORITY
-        thread = worker
-        worker.start()
-    }
-
-    fun restart() {
-        if (!started) return
-        restartRequested = true
-    }
-
-    fun stop() {
-        started = false
-        thread?.interrupt()
-        thread = null
-        current = emptyList()
-    }
-}
 
 /** Medidas del flujo recibido, actualizadas dos veces por segundo. */
 data class StreamStats(
@@ -196,6 +64,10 @@ class SrtReceiverController {
     @Volatile
     private var handle: Long = 0L
     private var job: Job? = null
+
+    /** Cada apertura tiene su número: una apertura vieja no pisa a la nueva. */
+    @Volatile
+    private var generation: Long = 0L
 
     private val lock = Any()
     private var track: AudioTrack? = null
@@ -239,11 +111,7 @@ class SrtReceiverController {
         onStats: (StreamStats) -> Unit = {}
     ) {
         releasePrevious()
-        val socket = SrtNative.recvCreate(source.url)
-        if (socket == 0L) return
-        synchronized(lock) { handle = socket }
-        val error = SrtNative.recvError(socket)
-        if (error.isNotEmpty()) Log.w("SrtReceiver", "SRT: $error")
+        val myGeneration = ++generation
 
         val buffer = ByteArray(4 * 1024 * 1024)
         val video = SrtVideoDecoder(maxHeight, onFrame) { rgba, width, height ->
@@ -262,7 +130,25 @@ class SrtReceiverController {
         // resolución que se decodifica y se pinta en el teléfono.
         if (lowBandwidth) video.setProxy(true)
 
-        job = scope.launch(Dispatchers.Default) {
+        job = scope.launch(Dispatchers.IO) {
+            // srt_connect puede tardar y en modo listener srt_accept espera al
+            // emisor: la apertura va acá para no congelar la interfaz.
+            val socket = SrtNative.recvCreate(source.url)
+            if (socket == 0L) {
+                video.close()
+                audio.close()
+                return@launch
+            }
+            if (myGeneration != generation) {
+                SrtNative.recvDestroy(socket)
+                video.close()
+                audio.close()
+                return@launch
+            }
+            synchronized(lock) { handle = socket }
+            val error = SrtNative.recvError(socket)
+            if (error.isNotEmpty()) Log.w("SrtReceiver", "SRT: $error")
+            try {
             var frames = 0
             var audioRate = 0
             var audioChannels = 0
@@ -324,8 +210,11 @@ class SrtReceiverController {
                     windowStart = now
                 }
             }
-            video.close()
-            audio.close()
+            } catch (_: Throwable) {
+            } finally {
+                video.close()
+                audio.close()
+            }
         }
     }
 
@@ -410,22 +299,16 @@ class SrtReceiverController {
     }
 
     fun stop() {
-        val running = synchronized(lock) {
-            val current = job
-            job = null
-            current
-        }
-        val socket = synchronized(lock) {
-            val current = handle
-            handle = 0L
-            current
-        }
-        running?.cancel()
-        releaseAudio()
-        destroyWhenIdle(running, socket)
+        generation++
+        cancelCurrent()
     }
 
     private fun releasePrevious() {
+        generation++
+        cancelCurrent()
+    }
+
+    private fun cancelCurrent() {
         val running = synchronized(lock) {
             val current = job
             job = null
@@ -496,6 +379,9 @@ private class SrtVideoDecoder(
     private val targetRect = Rect()
     private var rgba = ByteArray(0)
 
+    /** Serializa el cierre del lector con la pintura del último cuadro. */
+    private val surfaceLock = Any()
+
     var width = 0
         private set
     var height = 0
@@ -513,12 +399,14 @@ private class SrtVideoDecoder(
             if (!configure(size.first, size.second)) return
         }
         val codec = this.codec ?: return
-        val index = codec.dequeueInputBuffer(4_000)
-        if (index < 0) return
-        val input = codec.getInputBuffer(index) ?: return
-        input.clear()
-        input.put(buffer, 0, length)
-        codec.queueInputBuffer(index, 0, length, ptsUs, 0)
+        runCatching {
+            val index = codec.dequeueInputBuffer(4_000)
+            if (index < 0) return
+            val input = codec.getInputBuffer(index) ?: return
+            input.clear()
+            input.put(buffer, 0, length)
+            codec.queueInputBuffer(index, 0, length, ptsUs, 0)
+        }
     }
 
     private fun configure(width: Int, height: Int): Boolean {
@@ -533,11 +421,18 @@ private class SrtVideoDecoder(
                 width, height, android.graphics.ImageFormat.YUV_420_888, 3
             )
             imageReader.setOnImageAvailableListener({ source ->
-                val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    paint(image)
-                } finally {
-                    image.close()
+                synchronized(surfaceLock) {
+                    val image = runCatching { source.acquireLatestImage() }.getOrNull()
+                        ?: return@setOnImageAvailableListener
+                    try {
+                        paint(image)
+                    } catch (t: Throwable) {
+                        // Un cuadro que llega mientras el decodificador se cierra
+                        // deja el búfer inaccesible: se descarta y sigue el flujo.
+                        Log.w("SrtVideoDecoder", "Cuadro descartado: ${t.message}")
+                    } finally {
+                        runCatching { image.close() }
+                    }
                 }
             }, Handler(thread.looper))
             val created = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -623,18 +518,26 @@ private class SrtVideoDecoder(
     }
 
     fun close() {
-        codec?.let {
+        val oldCodec = codec
+        codec = null
+        oldCodec?.let {
             runCatching { it.stop() }
             runCatching { it.release() }
         }
-        codec = null
-        reader?.close()
+        val oldReader = reader
         reader = null
+        oldReader?.let {
+            runCatching { it.setOnImageAvailableListener(null, null) }
+            // Espera a que termine el cuadro en curso antes de soltar el lector.
+            synchronized(surfaceLock) { runCatching { it.close() } }
+        }
         surfaceThread?.quitSafely()
         surfaceThread = null
-        source = null
-        scaledA = null
-        scaledB = null
+        synchronized(surfaceLock) {
+            source = null
+            scaledA = null
+            scaledB = null
+        }
         width = 0
         height = 0
     }
